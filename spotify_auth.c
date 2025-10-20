@@ -1,18 +1,31 @@
 // spotify_auth.c
 // Handles the Spotify OAuth 2.0 PKCE Authorization Flow.
-// Compile with: `make lyrify-auth`
+// This version is now cross-platform for Windows and Linux.
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
 #include <curl/curl.h>
+
+// --- Platform-Specific Includes ---
+#ifdef _WIN32
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+    #include <windows.h>
+    // Link with the Winsock library on Windows
+    #pragma comment(lib, "ws2_32.lib")
+    // Use the Windows-specific underscore-prefixed versions of popen/pclose
+    #define popen _popen
+    #define pclose _pclose
+#else
+    #include <sys/types.hh>
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <unistd.h>
+#endif
 
 #include "config.h"
 
-// Struct for storing curl response data
 struct curl_string {
     char *ptr;
     size_t len;
@@ -21,6 +34,10 @@ struct curl_string {
 static void init_string(struct curl_string *s) {
     s->len = 0;
     s->ptr = malloc(1);
+    if (!s->ptr) {
+        fprintf(stderr, "malloc() failed\n");
+        exit(EXIT_FAILURE);
+    }
     s->ptr[0] = '\0';
 }
 
@@ -38,56 +55,32 @@ static size_t writefunc(void *ptr, size_t size, size_t nmemb, void *userdata) {
     return add;
 }
 
-// Generates a URL-safe random string for the code verifier
 int generate_code_verifier(char *buffer, size_t buffer_size) {
-    FILE *fp = fopen("/dev/urandom", "r");
-    if (!fp) {
-        perror("Could not open /dev/urandom");
-        return 0;
-    }
-    // Read 96 bytes to ensure the base64 output is long enough
-    unsigned char random_bytes[96];
-    if (fread(random_bytes, 1, sizeof(random_bytes), fp) != sizeof(random_bytes)) {
-        fprintf(stderr, "Could not read enough random bytes.\n");
-        fclose(fp);
-        return 0;
-    }
-    fclose(fp);
-
-    // Use openssl for robust base64 encoding
-    char command[512];
-    snprintf(command, sizeof(command), "openssl base64 -e | tr '/+' '_-' | tr -d '='");
+    char command[256];
+    snprintf(command, sizeof(command),
+             "openssl rand -base64 96 | tr '/+' '_-' | tr -d '='");
     
-    FILE *pipe = popen(command, "w+");
+    FILE *pipe = popen(command, "r");
     if (!pipe) {
-        perror("Could not execute openssl base64 command");
-        return 0;
-    }
-    fwrite(random_bytes, 1, sizeof(random_bytes), pipe);
-    pclose(pipe); // Close write pipe to signal EOF
-
-    pipe = popen(command, "r"); // Reopen for reading
-     if (!pipe) {
-        perror("Could not execute openssl base64 command for reading");
+        perror("Could not execute command to generate verifier");
         return 0;
     }
 
     if (fgets(buffer, buffer_size, pipe) == NULL) {
-        fprintf(stderr, "Failed to read base64 output from pipe.\n");
+        fprintf(stderr, "Failed to read verifier from pipe.\n");
         pclose(pipe);
         return 0;
     }
-    buffer[strcspn(buffer, "\n")] = 0; // Remove newline
+    
+    buffer[strcspn(buffer, "\n")] = 0;
     pclose(pipe);
-
     return 1;
 }
 
-// Generates the code challenge from the verifier
 int generate_code_challenge(const char *verifier, char *challenge_buffer, size_t buffer_size) {
     char command[512];
     snprintf(command, sizeof(command), 
-             "echo -n '%s' | openssl dgst -sha256 -binary | openssl base64 -e | tr '/+' '_-' | tr -d '='", verifier);
+             "echo -n \"%s\" | openssl dgst -sha256 -binary | openssl base64 -e | tr '/+' '_-' | tr -d '='", verifier);
 
     FILE *pipe = popen(command, "r");
     if (!pipe) {
@@ -105,7 +98,6 @@ int generate_code_challenge(const char *verifier, char *challenge_buffer, size_t
     return 1;
 }
 
-// Opens the user's browser to the Spotify authorization URL
 void open_browser_for_auth(const char *code_challenge) {
     char auth_url[1024];
     CURL *curl = curl_easy_init();
@@ -121,7 +113,9 @@ void open_browser_for_auth(const char *code_challenge) {
     curl_easy_cleanup(curl);
 
     char command[1200];
-    #if defined(__APPLE__)
+    #ifdef _WIN32
+        snprintf(command, sizeof(command), "start \"\" \"%s\"", auth_url);
+    #elif __APPLE__
         snprintf(command, sizeof(command), "open \"%s\"", auth_url);
     #else
         snprintf(command, sizeof(command), "xdg-open \"%s\"", auth_url);
@@ -132,16 +126,21 @@ void open_browser_for_auth(const char *code_challenge) {
     system(command);
 }
 
-// Starts a simple server to listen for the callback
 char* wait_for_callback() {
-    int server_fd, new_socket;
     struct sockaddr_in address;
     int opt = 1;
-    socklen_t addrlen = sizeof(address);
     char buffer[2048] = {0};
+    
+    #ifdef _WIN32
+        SOCKET server_fd, new_socket;
+        int addrlen = sizeof(address);
+    #else
+        int server_fd, new_socket;
+        socklen_t addrlen = sizeof(address);
+    #endif
 
     server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt));
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = INADDR_ANY;
     address.sin_port = htons(PORT);
@@ -159,14 +158,20 @@ char* wait_for_callback() {
     if (new_socket < 0) {
         perror("accept"); return NULL;
     }
-
-    read(new_socket, buffer, sizeof(buffer) - 1);
     
     const char *response = "HTTP/1.1 200 OK\nContent-Type: text/html\n\n<html><body style='font-family: sans-serif; background-color: #121212; color: white; text-align: center; padding-top: 5em;'><h1>Authentication successful!</h1><p>You can close this window now.</p></body></html>";
-    write(new_socket, response, strlen(response));
-    
-    close(new_socket);
-    shutdown(server_fd, SHUT_RDWR);
+
+    #ifdef _WIN32
+        recv(new_socket, buffer, sizeof(buffer) - 1, 0);
+        send(new_socket, response, strlen(response), 0);
+        closesocket(new_socket);
+        closesocket(server_fd);
+    #else
+        read(new_socket, buffer, sizeof(buffer) - 1);
+        write(new_socket, response, strlen(response));
+        close(new_socket);
+        shutdown(server_fd, SHUT_RDWR);
+    #endif
 
     char *code_start = strstr(buffer, "code=");
     if (code_start) {
@@ -182,7 +187,6 @@ char* wait_for_callback() {
     return NULL;
 }
 
-// Exchange the authorization code for an access token
 int exchange_code_for_tokens(const char *code, const char *verifier) {
     CURL *curl = curl_easy_init();
     if(!curl) return 0;
@@ -224,13 +228,20 @@ int exchange_code_for_tokens(const char *code, const char *verifier) {
     return 1;
 }
 
-
 int main() {
+    #ifdef _WIN32
+        WSADATA wsaData;
+        if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+            fprintf(stderr, "WSAStartup failed.\n");
+            return 1;
+        }
+    #endif
+
     if (strcmp(CLIENT_ID, "YOUR_CLIENT_ID") == 0) {
         fprintf(stderr, "\nERROR: Please set your CLIENT_ID in config.h before running!\n");
         return 1;
     }
-
+    
     char verifier[129];
     char challenge[129];
 
@@ -256,7 +267,10 @@ int main() {
         fprintf(stderr, "Authentication failed.\n");
         return 1;
     }
-
+    
+    #ifdef _WIN32
+        WSACleanup();
+    #endif
     return 0;
 }
 

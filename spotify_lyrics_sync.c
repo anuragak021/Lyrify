@@ -1,17 +1,32 @@
 // spotify_lyrics_sync.c
 // Displays synced lyrics from LRCLIB based on Spotify's currently playing song.
-// Build with: `make lyrify`
+
+#ifdef _WIN32
+    #include <windows.h>
+    #include <stdint.h>
+    int nanosleep(const struct timespec *req, struct timespec *rem) {
+        (void)rem;
+        Sleep(req->tv_sec * 1000 + req->tv_nsec / 1000000);
+        return 0;
+    }
+    void sleep(unsigned int seconds) {
+        Sleep(seconds * 1000);
+    }
+    #define strdup _strdup
+#else
+    #define _POSIX_C_SOURCE 200809L
+    #include <unistd.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 #include <curl/curl.h>
 #include <jansson.h>
 #include <math.h>
 
-#include "spotify_token_manager.h" // Our new token handler
+#include "spotify_token_manager.h"
 
 typedef struct {
     int start_ms;
@@ -23,7 +38,6 @@ struct curl_string {
     size_t len;
 };
 
-//--------------------- CURL WRITE HANDLER ---------------------
 static void init_string(struct curl_string *s) {
     s->len = 0;
     s->ptr = malloc(1);
@@ -34,19 +48,13 @@ static size_t writefunc(void *ptr, size_t size, size_t nmemb, void *userdata) {
     struct curl_string *s = (struct curl_string*)userdata;
     size_t add = size * nmemb;
     s->ptr = realloc(s->ptr, s->len + add + 1);
-    if (!s->ptr) {
-        fprintf(stderr, "realloc() failed\n");
-        exit(EXIT_FAILURE);
-    }
+    if (!s->ptr) { exit(EXIT_FAILURE); }
     memcpy(s->ptr + s->len, ptr, add);
     s->len += add;
     s->ptr[s->len] = '\0';
     return add;
 }
 
-//--------------------- SPOTIFY API CALLS ----------------------
-
-// Fetches the raw JSON for the currently playing track from Spotify
 char* get_spotify_current_raw(long long *rtt_ms) {
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
@@ -70,11 +78,19 @@ char* get_spotify_current_raw(long long *rtt_ms) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writefunc);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
     
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    #ifndef _WIN32
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+    #endif
+    
     CURLcode res = curl_easy_perform(curl);
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    *rtt_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+
+    #ifndef _WIN32
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        *rtt_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+    #else
+        *rtt_ms = 0;
+    #endif
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -83,29 +99,13 @@ char* get_spotify_current_raw(long long *rtt_ms) {
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) {
-        fprintf(stderr, "curl_easy_perform() failed: %s\n", curl_easy_strerror(res));
-        free(s.ptr);
-        return NULL;
-    }
-    
-    if (http_code == 204) { // 204 No Content - nothing is playing
-        free(s.ptr);
-        return NULL;
-    }
-    
-    if (http_code != 200) {
-        fprintf(stderr, "Spotify API returned HTTP %ld\n", http_code);
-        fprintf(stderr, "Response: %s\n", s.ptr);
-        free(s.ptr);
-        // An expired token often results in 401, the token manager will handle it on the next call.
-        return NULL;
-    }
+    if (res != CURLE_OK) { free(s.ptr); return NULL; }
+    if (http_code == 204) { free(s.ptr); return NULL; }
+    if (http_code != 200) { free(s.ptr); return NULL; }
 
     return s.ptr;
 }
 
-// Parses the playback JSON to extract key information
 int parse_spotify_playback(const char *raw, char *id, char *title, char *artist, int *dur, int *prog) {
     if (!raw) return 0;
     json_error_t error;
@@ -117,16 +117,12 @@ int parse_spotify_playback(const char *raw, char *id, char *title, char *artist,
     if (item && json_is_object(item)) {
         json_t *progress = json_object_get(root, "progress_ms");
         if (prog && progress) *prog = json_integer_value(progress);
-
         json_t *track_id = json_object_get(item, "id");
         if (id && track_id) strncpy(id, json_string_value(track_id), 127);
-        
         json_t *duration = json_object_get(item, "duration_ms");
         if (dur && duration) *dur = json_integer_value(duration);
-
         json_t *name = json_object_get(item, "name");
         if (title && name) strncpy(title, json_string_value(name), 255);
-
         json_t *artists = json_object_get(item, "artists");
         if (artist && json_is_array(artists) && json_array_size(artists) > 0) {
             json_t *first_artist = json_array_get(artists, 0);
@@ -140,7 +136,6 @@ int parse_spotify_playback(const char *raw, char *id, char *title, char *artist,
     return success;
 }
 
-//--------------------- LRCLIB API CALLS -----------------------
 char* fetch_lrclib_raw(const char *artist, const char *title, int duration_s) {
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
@@ -163,10 +158,7 @@ char* fetch_lrclib_raw(const char *artist, const char *title, int duration_s) {
     CURLcode res = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) {
-        free(s.ptr);
-        return NULL;
-    }
+    if (res != CURLE_OK) { free(s.ptr); return NULL; }
     return s.ptr;
 }
 
@@ -178,7 +170,6 @@ int parse_lrc_time_ms(const char *timestr) {
     return -1;
 }
 
-// Parses raw LRC text into a structured array of lyric lines
 int parse_lrc_to_lines(const char *lrc_text, lyric_line_t **lines_ptr, int *nlines_ptr) {
     int capacity = 20;
     *lines_ptr = malloc(sizeof(lyric_line_t) * capacity);
@@ -206,7 +197,6 @@ int parse_lrc_to_lines(const char *lrc_text, lyric_line_t **lines_ptr, int *nlin
     return *nlines_ptr > 0;
 }
 
-
 int fetch_lrclib_lyrics(const char *artist, const char *title, int duration_ms, lyric_line_t **lines, int *nlines) {
     char *raw = fetch_lrclib_raw(artist, title, duration_ms / 1000);
     if (!raw) return 0;
@@ -225,8 +215,6 @@ int fetch_lrclib_lyrics(const char *artist, const char *title, int duration_ms, 
     return success;
 }
 
-//--------------------- LYRIC DISPLAY LOGIC --------------------
-
 int find_line_index(lyric_line_t *lines, int n, int progress_ms) {
     if (n == 0 || progress_ms < lines[0].start_ms) return -1;
     for (int i = 0; i < n - 1; i++) {
@@ -234,20 +222,30 @@ int find_line_index(lyric_line_t *lines, int n, int progress_ms) {
             return i;
         }
     }
-    return n - 1; // Last line
+    return n - 1;
 }
 
 void display_line(int idx, lyric_line_t *lines, int nlines) {
-    printf("\r\033[K"); // Erase line
+    #ifdef _WIN32
+        static int ansi_enabled = 0;
+        if (!ansi_enabled) {
+            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            DWORD dwMode = 0;
+            GetConsoleMode(hOut, &dwMode);
+            dwMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            SetConsoleMode(hOut, dwMode);
+            ansi_enabled = 1;
+        }
+    #endif
+
+    printf("\r");
     if (idx >= 0 && idx < nlines) {
-        // ANSI escape codes for bold and green text
-        printf("\033[1;32m%s\033[0m", lines[idx].text);
+        printf("\033[K\033[1;32m%s\033[0m", lines[idx].text);
+    } else {
+        printf("\033[K");
     }
     fflush(stdout);
 }
-
-
-//--------------------- MAIN LOOP ------------------------------
 
 int main(void) {
     char last_id[128] = "";
@@ -284,8 +282,8 @@ int main(void) {
                 nlines = 0;
             }
             strcpy(last_id, id);
-            printf("\r\033[K\n"); // Clear line and add newline
-            printf("Now Playing: \033[1;34m%s\033[0m — \033[1;36m%s\033[0m\n", title, artist);
+            printf("\r\033[K\n");
+            printf("Now Playing: \033[1;34m%s\033[0m - \033[1;36m%s\033[0m\n", title, artist);
             if (!fetch_lrclib_lyrics(artist, title, dur, &lines, &nlines)) {
                 printf("No synced lyrics found for this track.\n\n");
                 sleep(3);
@@ -315,7 +313,7 @@ int main(void) {
             free(raw2);
             if (strcmp(id2, id) != 0) break;
 
-            int adj = prog2 + (int)(rtt2 / 2.0); // Adjust for network latency
+            int adj = prog2 + (int)(rtt2 / 2.0);
             int current_idx = find_line_index(lines, nlines, adj);
             
             if (current_idx != last_idx) {
@@ -323,9 +321,10 @@ int main(void) {
                 last_idx = current_idx;
             }
             
-            struct timespec ts = {0, 100000000}; // Sleep 100ms
+            struct timespec ts = {0, 100000000};
             nanosleep(&ts, NULL);
         }
     }
     return 0;
 }
+
