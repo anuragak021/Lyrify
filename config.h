@@ -1,9 +1,20 @@
-// config.h  -- DEV ONLY: keep this file private (chmod 600)
+// config.h
 #ifndef CONFIG_H
 #define CONFIG_H
 
-// Replace the placeholder below with your real access token (from the curl result).
-// Do NOT share this file publicly.
-#define ACCESS_TOKEN "BQAFAEkQ6R97h6oI7cE8KfBcj7cItWqbYvmxEKF8Qs_kJwbsIQx50yVn_slV4-0Cy1HH5QxW6xBaUOKg1cKXrCw679rq32jvBRCSZAc-ge9LH-QsRgfxIbXtAT61ec9EZ7-t5bQssufjpOmTlAIMYp4BXZokddVpo_sZqSeizmnTwYDSRwMPnQZlz4_ATThm7I_BsuS3j-offm28Gj_I4zDPCXau_F-Nw1cIz2zRN7g4Jcie6TEfAQwtKQ"
+// 1. Paste your Spotify Application Client ID here.
+//    You can get this from your Spotify Developer Dashboard:
+//    https://developer.spotify.com/dashboard
+#define CLIENT_ID "YOUR_CLIENT_ID" // <-- IMPORTANT: REPLACE THIS
+
+// 2. This is the Redirect URI you must add to your Spotify App settings.
+//    It must be exactly: http://localhost:8888/callback
+#define REDIRECT_URI "http://localhost:8888/callback"
+#define PORT 8888
+
+// 3. Define the permissions your app needs.
+//    "user-read-playback-state" is for getting the current song.
+#define SCOPE "user-read-playback-state"
+
 #endif // CONFIG_H
 
