@@ -1,20 +1,16 @@
-// spotify_lyrics_sync.c
-// Displays synced lyrics from LRCLIB based on Spotify's currently playing song.
+// spotify_lyrics_sync.c (Lyrify Main Application)
+#define _POSIX_C_SOURCE 200809L
 
 #ifdef _WIN32
+    #define _WIN32_WINNT 0x0600
     #include <windows.h>
-    #include <stdint.h>
-    int nanosleep(const struct timespec *req, struct timespec *rem) {
-        (void)rem;
-        Sleep(req->tv_sec * 1000 + req->tv_nsec / 1000000);
-        return 0;
-    }
-    void sleep(unsigned int seconds) {
-        Sleep(seconds * 1000);
-    }
-    #define strdup _strdup
+    // Define strdup for MSVC compatibility, although MinGW provides it
+    #ifndef strdup
+        #define strdup _strdup
+    #endif
+    // Define the POSIX sleep function in terms of the Windows Sleep function
+    #define sleep(seconds) Sleep((seconds) * 1000)
 #else
-    #define _POSIX_C_SOURCE 200809L
     #include <unistd.h>
 #endif
 
@@ -28,302 +24,312 @@
 
 #include "spotify_token_manager.h"
 
+// Define ANSI color codes for output highlighting
+#define ANSI_COLOR_RESET   "\x1b[0m"
+#define ANSI_COLOR_YELLOW  "\x1b[33m"
+#define ANSI_COLOR_CYAN    "\x1b[36m"
+#define ANSI_COLOR_GREEN   "\x1b[92m"
+#define ANSI_COLOR_GRAY    "\x1b[90m"
+
+// Structure to hold a single line of LRC lyrics
 typedef struct {
     int start_ms;
     char *text;
 } lyric_line_t;
 
+// Structure for libcurl to write response into a string
 struct curl_string {
     char *ptr;
     size_t len;
 };
 
+#ifdef _WIN32
+// Function to enable ANSI escape codes in the Windows 10+ console
+void enable_ansi_colors() {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut == INVALID_HANDLE_VALUE) return;
+    DWORD dwMode = 0;
+    if (!GetConsoleMode(hOut, &dwMode)) return;
+    dwMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    SetConsoleMode(hOut, dwMode);
+}
+#endif
+
+// Initialize a curl_string
 static void init_string(struct curl_string *s) {
     s->len = 0;
     s->ptr = malloc(1);
     s->ptr[0] = '\0';
 }
 
+// Callback function for libcurl to write data into our struct
 static size_t writefunc(void *ptr, size_t size, size_t nmemb, void *userdata) {
     struct curl_string *s = (struct curl_string*)userdata;
     size_t add = size * nmemb;
-    s->ptr = realloc(s->ptr, s->len + add + 1);
-    if (!s->ptr) { exit(EXIT_FAILURE); }
+    char* new_ptr = realloc(s->ptr, s->len + add + 1);
+    if (new_ptr == NULL) {
+        fprintf(stderr, "realloc() failed\n");
+        return 0;
+    }
+    s->ptr = new_ptr;
     memcpy(s->ptr + s->len, ptr, add);
     s->len += add;
     s->ptr[s->len] = '\0';
     return add;
 }
 
+// Gets the current playback state from Spotify
 char* get_spotify_current_raw(long long *rtt_ms) {
-    CURL *curl = curl_easy_init();
-    if (!curl) return NULL;
-
+    CURL *curl;
+    CURLcode res;
     char *access_token = get_access_token();
-    if (!access_token) {
-        curl_easy_cleanup(curl);
-        return NULL;
-    }
+    if (!access_token) return NULL;
 
     struct curl_string s;
     init_string(&s);
 
-    struct curl_slist *headers = NULL;
-    char auth_header[256];
-    snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", access_token);
-    headers = curl_slist_append(headers, auth_header);
+    curl = curl_easy_init();
+    if (curl) {
+        struct curl_slist *headers = NULL;
+        char auth_header[256];
+        snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", access_token);
+        headers = curl_slist_append(headers, auth_header);
 
-    curl_easy_setopt(curl, CURLOPT_URL, "https://api.spotify.com/v1/me/player/currently-playing");
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writefunc);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
-    
-    #ifndef _WIN32
-        struct timespec start, end;
-        clock_gettime(CLOCK_MONOTONIC, &start);
-    #endif
-    
-    CURLcode res = curl_easy_perform(curl);
+        curl_easy_setopt(curl, CURLOPT_URL, "https://api.spotify.com/v1/me/player/currently-playing");
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writefunc);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
 
-    #ifndef _WIN32
-        clock_gettime(CLOCK_MONOTONIC, &end);
-        *rtt_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
-    #else
-        *rtt_ms = 0;
-    #endif
+        clock_t start = clock();
+        res = curl_easy_perform(curl);
+        clock_t end = clock();
+        *rtt_ms = (long long)((double)(end - start) / CLOCKS_PER_SEC * 1000);
+        
+        if (res != CURLE_OK) {
+            fprintf(stderr, "curl_easy_perform() failed: %s\n", curl_easy_strerror(res));
+            free(s.ptr);
+            s.ptr = NULL;
+        }
 
-    long http_code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-
+        curl_slist_free_all(headers);
+        curl_easy_cleanup(curl);
+    }
     free(access_token);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK) { free(s.ptr); return NULL; }
-    if (http_code == 204) { free(s.ptr); return NULL; }
-    if (http_code != 200) { free(s.ptr); return NULL; }
-
     return s.ptr;
 }
 
-int parse_spotify_playback(const char *raw, char *id, char *title, char *artist, int *dur, int *prog) {
-    if (!raw) return 0;
+// Parses the JSON response from Spotify
+int parse_spotify_playback(const char *raw, char *id, char *title, char *artist, int *duration_ms, int *progress_ms) {
     json_error_t error;
     json_t *root = json_loads(raw, 0, &error);
     if (!root) return 0;
 
-    int success = 0;
-    json_t *item = json_object_get(root, "item");
-    if (item && json_is_object(item)) {
-        json_t *progress = json_object_get(root, "progress_ms");
-        if (prog && progress) *prog = json_integer_value(progress);
-        json_t *track_id = json_object_get(item, "id");
-        if (id && track_id) strncpy(id, json_string_value(track_id), 127);
-        json_t *duration = json_object_get(item, "duration_ms");
-        if (dur && duration) *dur = json_integer_value(duration);
-        json_t *name = json_object_get(item, "name");
-        if (title && name) strncpy(title, json_string_value(name), 255);
-        json_t *artists = json_object_get(item, "artists");
-        if (artist && json_is_array(artists) && json_array_size(artists) > 0) {
-            json_t *first_artist = json_array_get(artists, 0);
-            json_t *artist_name = json_object_get(first_artist, "name");
-            if (artist_name) strncpy(artist, json_string_value(artist_name), 255);
-        }
-        success = 1;
+    int is_playing = 0;
+    json_t *is_playing_json = json_object_get(root, "is_playing");
+    if (json_is_boolean(is_playing_json) && json_is_true(is_playing_json)) {
+        is_playing = 1;
     }
 
+    if (!is_playing) {
+        json_decref(root);
+        return 0;
+    }
+
+    json_t *item = json_object_get(root, "item");
+    if (!item || !json_is_object(item)) {
+        json_decref(root);
+        return 0;
+    }
+
+    // Extract data...
+    json_t *id_json = json_object_get(item, "id");
+    if (id && json_is_string(id_json)) strncpy(id, json_string_value(id_json), 127);
+
+    json_t *name_json = json_object_get(item, "name");
+    if (title && json_is_string(name_json)) strncpy(title, json_string_value(name_json), 255);
+
+    json_t *artists_arr = json_object_get(item, "artists");
+    if (artist && json_is_array(artists_arr) && json_array_size(artists_arr) > 0) {
+        json_t *first_artist = json_array_get(artists_arr, 0);
+        json_t *artist_name_json = json_object_get(first_artist, "name");
+        if (json_is_string(artist_name_json)) strncpy(artist, json_string_value(artist_name_json), 255);
+    }
+
+    json_t *dur_json = json_object_get(item, "duration_ms");
+    if (duration_ms && json_is_integer(dur_json)) *duration_ms = (int)json_integer_value(dur_json);
+
+    json_t *prog_json = json_object_get(root, "progress_ms");
+    if (progress_ms && json_is_integer(prog_json)) *progress_ms = (int)json_integer_value(prog_json);
+
     json_decref(root);
-    return success;
+    return 1;
 }
 
-char* fetch_lrclib_raw(const char *artist, const char *title, int duration_s) {
+// Helper to compare lyric lines for sorting
+static int cmp_lines(const void *a, const void *b) {
+    return ((lyric_line_t*)a)->start_ms - ((lyric_line_t*)b)->start_ms;
+}
+
+// Fetch and parse lyrics from LRCLIB
+int fetch_lrclib_lyrics(const char *artist, const char *title, int duration_s, lyric_line_t **lines, int *nlines) {
     CURL *curl = curl_easy_init();
-    if (!curl) return NULL;
+    if (!curl) return 0;
+
+    char url[1024];
+    char *artist_esc = curl_easy_escape(curl, artist, 0);
+    char *title_esc = curl_easy_escape(curl, title, 0);
+    snprintf(url, sizeof(url), "https://lrclib.net/api/get?artist_name=%s&track_name=%s&album_name=&duration=%d", artist_esc, title_esc, duration_s);
+    curl_free(artist_esc);
+    curl_free(title_esc);
 
     struct curl_string s;
     init_string(&s);
-
-    char url[1024];
-    char *escaped_artist = curl_easy_escape(curl, artist, 0);
-    char *escaped_title = curl_easy_escape(curl, title, 0);
-    snprintf(url, sizeof(url), "https://lrclib.net/api/get?artist_name=%s&track_name=%s&album_name=&duration=%d",
-             escaped_artist, escaped_title, duration_s);
-    curl_free(escaped_artist);
-    curl_free(escaped_title);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writefunc);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
-    
-    CURLcode res = curl_easy_perform(curl);
+    curl_easy_perform(curl);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) { free(s.ptr); return NULL; }
-    return s.ptr;
-}
+    if (s.len == 0) { free(s.ptr); return 0; }
 
-int parse_lrc_time_ms(const char *timestr) {
-    int min, sec, cs;
-    if (sscanf(timestr, "[%d:%d.%d]", &min, &sec, &cs) == 3) {
-        return min * 60000 + sec * 1000 + cs * 10;
-    }
-    return -1;
-}
-
-int parse_lrc_to_lines(const char *lrc_text, lyric_line_t **lines_ptr, int *nlines_ptr) {
-    int capacity = 20;
-    *lines_ptr = malloc(sizeof(lyric_line_t) * capacity);
-    *nlines_ptr = 0;
-    
-    char *lrc_copy = strdup(lrc_text);
-    char *line = strtok(lrc_copy, "\n\r");
-    while (line) {
-        if (line[0] == '[' && (line[3] == ':' || line[4] == ':')) {
-            int time_ms = parse_lrc_time_ms(line);
-            char *text_start = strchr(line, ']');
-            if (time_ms != -1 && text_start && *(text_start + 1) != '\0') {
-                if (*nlines_ptr >= capacity) {
-                    capacity *= 2;
-                    *lines_ptr = realloc(*lines_ptr, sizeof(lyric_line_t) * capacity);
-                }
-                (*lines_ptr)[*nlines_ptr].start_ms = time_ms;
-                (*lines_ptr)[*nlines_ptr].text = strdup(text_start + 1);
-                (*nlines_ptr)++;
-            }
-        }
-        line = strtok(NULL, "\n\r");
-    }
-    free(lrc_copy);
-    return *nlines_ptr > 0;
-}
-
-int fetch_lrclib_lyrics(const char *artist, const char *title, int duration_ms, lyric_line_t **lines, int *nlines) {
-    char *raw = fetch_lrclib_raw(artist, title, duration_ms / 1000);
-    if (!raw) return 0;
-    
     json_error_t error;
-    json_t *root = json_loads(raw, 0, &error);
-    free(raw);
+    json_t *root = json_loads(s.ptr, 0, &error);
+    free(s.ptr);
     if (!root) return 0;
 
-    const char *lrc_text = json_string_value(json_object_get(root, "syncedLyrics"));
-    int success = 0;
-    if (lrc_text) {
-        success = parse_lrc_to_lines(lrc_text, lines, nlines);
+    json_t *synced_lyrics_json = json_object_get(root, "syncedLyrics");
+    if (!json_is_string(synced_lyrics_json)) {
+        json_decref(root);
+        return 0;
     }
+
+    const char *lrc_text = json_string_value(synced_lyrics_json);
+    char *lrc_copy = strdup(lrc_text);
+    char *line = strtok(lrc_copy, "\n");
+    int count = 0;
+
+    while (line) {
+        if (line[0] == '[' && isdigit(line[1])) count++;
+        line = strtok(NULL, "\n");
+    }
+    free(lrc_copy);
+
+    if (count == 0) { json_decref(root); return 0; }
+
+    *lines = malloc(sizeof(lyric_line_t) * count);
+    *nlines = 0;
+    
+    lrc_copy = strdup(lrc_text);
+    line = strtok(lrc_copy, "\n");
+    
+    while(line) {
+        int m, ss, cs;
+        if (sscanf(line, "[%d:%d.%d]", &m, &ss, &cs) == 3) {
+            char *text_start = strchr(line, ']');
+            if (text_start && text_start[1] != '\0') {
+                (*lines)[*nlines].start_ms = m * 60000 + ss * 1000 + cs * 10;
+                (*lines)[*nlines].text = strdup(text_start + 2); // Skip "] "
+                (*nlines)++;
+            }
+        }
+        line = strtok(NULL, "\n");
+    }
+    free(lrc_copy);
     json_decref(root);
-    return success;
+    
+    qsort(*lines, *nlines, sizeof(lyric_line_t), cmp_lines);
+    
+    return *nlines > 0;
 }
 
-int find_line_index(lyric_line_t *lines, int n, int progress_ms) {
-    if (n == 0 || progress_ms < lines[0].start_ms) return -1;
-    for (int i = 0; i < n - 1; i++) {
-        if (progress_ms >= lines[i].start_ms && progress_ms < lines[i+1].start_ms) {
-            return i;
-        }
-    }
-    return n - 1;
-}
 
-void display_line(int idx, lyric_line_t *lines, int nlines) {
-    #ifdef _WIN32
-        static int ansi_enabled = 0;
-        if (!ansi_enabled) {
-            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-            DWORD dwMode = 0;
-            GetConsoleMode(hOut, &dwMode);
-            dwMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-            SetConsoleMode(hOut, dwMode);
-            ansi_enabled = 1;
-        }
-    #endif
-
-    printf("\r");
-    if (idx >= 0 && idx < nlines) {
-        printf("\033[K\033[1;32m%s\033[0m", lines[idx].text);
-    } else {
-        printf("\033[K");
-    }
-    fflush(stdout);
-}
-
+// Main application loop
 int main(void) {
-    char last_id[128] = "";
+#ifdef _WIN32
+    enable_ansi_colors();
+#endif
+
     lyric_line_t *lines = NULL;
     int nlines = 0;
-
-    printf("Lyrify - Synced Lyrics for Spotify\n");
-    printf("------------------------------------\n");
+    char last_id[128] = "";
 
     while (1) {
-        long long rtt=0;
-        char *raw = get_spotify_current_raw(&rtt);
-        if (!raw) {
-            printf("\rNo song playing or failed to connect. Retrying...");
-            fflush(stdout);
-            sleep(2);
+        long long rtt1 = 0;
+        char *raw1 = get_spotify_current_raw(&rtt1);
+        if (!raw1) {
+            printf("Could not get Spotify status. Is Spotify running? Retrying...\n");
+            sleep(5);
             continue;
         }
 
-        char id[128]="", title[256]="", artist[256]="";
-        int dur=-1, prog=-1;
-        if (!parse_spotify_playback(raw, id, title, artist, &dur, &prog)) {
-            free(raw);
-            sleep(1);
+        char id[128] = "", title[256] = "", artist[256] = "";
+        int dur = -1, prog = -1;
+
+        if (!parse_spotify_playback(raw1, id, title, artist, &dur, &prog)) {
+            printf(ANSI_COLOR_GRAY "No song is currently playing on Spotify..." ANSI_COLOR_RESET "\r");
+            fflush(stdout);
+            free(raw1);
+            sleep(3);
             continue;
         }
-        free(raw);
+        free(raw1);
 
         if (strcmp(id, last_id) != 0) {
             if (lines) {
                 for (int i = 0; i < nlines; i++) free(lines[i].text);
                 free(lines);
                 lines = NULL;
-                nlines = 0;
             }
             strcpy(last_id, id);
-            printf("\r\033[K\n");
-            printf("Now Playing: \033[1;34m%s\033[0m - \033[1;36m%s\033[0m\n", title, artist);
-            if (!fetch_lrclib_lyrics(artist, title, dur, &lines, &nlines)) {
-                printf("No synced lyrics found for this track.\n\n");
-                sleep(3);
+            printf("\033[2J\033[H"); // Clear screen
+            printf(ANSI_COLOR_YELLOW "Now Playing: %s — %s\n\n" ANSI_COLOR_RESET, title, artist);
+            
+            if (!fetch_lrclib_lyrics(artist, title, dur / 1000, &lines, &nlines)) {
+                printf(ANSI_COLOR_GRAY "No synced lyrics found for this track.\n" ANSI_COLOR_RESET);
+                sleep(5);
                 continue;
             }
-            printf("Synced lyrics found.\n\n");
         }
 
-        if (!lines) {
-            sleep(1);
-            continue;
-        }
+        if (!lines) { sleep(2); continue; }
 
-        int last_idx = -1;
-        while (1) {
-            long long rtt2=0;
-            char *raw2 = get_spotify_current_raw(&rtt2);
-            if (!raw2) {
-                struct timespec ts = {0, 200000000};
-                nanosleep(&ts, NULL);
-                continue;
+        int current_line_idx = -1;
+        for (int i = 0; i < nlines; i++) {
+            if (prog >= lines[i].start_ms) {
+                current_line_idx = i;
+            } else {
+                break;
             }
-
-            char id2[128]="";
-            int dur2=-1, prog2=-1;
-            parse_spotify_playback(raw2, id2, NULL, NULL, &dur2, &prog2);
-            free(raw2);
-            if (strcmp(id2, id) != 0) break;
-
-            int adj = prog2 + (int)(rtt2 / 2.0);
-            int current_idx = find_line_index(lines, nlines, adj);
-            
-            if (current_idx != last_idx) {
-                display_line(current_idx, lines, nlines);
-                last_idx = current_idx;
-            }
-            
-            struct timespec ts = {0, 100000000};
-            nanosleep(&ts, NULL);
         }
+
+        printf("\r\033[K"); // Clear current line
+        
+        // Print previous, current, and next lines
+        if (current_line_idx > 0) {
+             printf(ANSI_COLOR_GRAY "%s\n" ANSI_COLOR_RESET, lines[current_line_idx - 1].text);
+        }
+        
+        if (current_line_idx != -1) {
+             printf(ANSI_COLOR_CYAN "▶ %s\n" ANSI_COLOR_RESET, lines[current_line_idx].text);
+        }
+
+        if (current_line_idx + 1 < nlines) {
+            printf(ANSI_COLOR_GRAY "%s\n" ANSI_COLOR_RESET, lines[current_line_idx + 1].text);
+        }
+
+        // Move cursor back up to overwrite
+        int lines_printed = (current_line_idx > 0) + (current_line_idx != -1) + (current_line_idx + 1 < nlines);
+        printf("\033[%dA", lines_printed);
+
+        fflush(stdout);
+        struct timespec ts = {0, 200000000}; // 200ms
+        nanosleep(&ts, NULL);
+    }
+
+    if (lines) {
+        for (int i = 0; i < nlines; i++) free(lines[i].text);
+        free(lines);
     }
     return 0;
 }
