@@ -1,0 +1,11 @@
+# Compiled files and executables
+*.o
+*.exe
+*.stackdump
+nul
+
+# User-specific credentials file
+tokens.json
+
+# Image files from our debugging conversation
+*.png
